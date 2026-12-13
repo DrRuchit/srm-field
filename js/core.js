@@ -159,7 +159,7 @@ async function gh(path, { method = 'GET', body, settings } = {}) {
   return res.status === 204 ? null : res.json();
 }
 function ghMessage(status, msg) {
-  if (status === 401) return 'GitHub rejected the token (expired, revoked or mistyped). Paste a new one in Team → Settings.';
+  if (status === 401) return 'GitHub rejected the token (expired, revoked or mistyped). Paste a new one in Team → Replace access token.';
   if (status === 403) return /rate limit/i.test(msg) ? 'GitHub rate limit reached. Wait a few minutes; nothing is lost.' : 'This token cannot write to the repo. It needs Contents: Read and write on this repository.';
   if (status === 404) return 'Repository not found, or the token has no access to it. Check owner/name and the token\'s repository access.';
   if (status === 409) return 'The repository is empty. It needs its first commit (content/content.json).';
