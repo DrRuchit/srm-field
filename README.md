@@ -17,7 +17,7 @@ phone (this app, offline-first)  ──►  your PRIVATE data repo on GitHub
 
 - Each phone writes only its own files, so team members never overwrite each other. Answers from different people on the same checkpoint are merged (latest wins) and any disagreement is listed for the debrief.
 - The checklist, facility list and team list come from `content/content.json` in the data repo, so the app itself carries no mission content.
-- The access token stays on the phone and is sent only to `api.github.com`.
+- The team key stays on the phone and is sent only to `api.github.com`.
 
 ## Set up a mission
 
@@ -26,19 +26,13 @@ phone (this app, offline-first)  ──►  your PRIVATE data repo on GitHub
    - Repository access: *Only select repositories* → the data repository
    - Permissions: *Contents → Read and write* (Metadata read-only is added automatically)
    - Expiration: the day after the mission ends
-3. **Open the app on the phone** with the data repo in the link:
-   `https://<your-user>.github.io/srm-field/#repo=<owner>/<data-repo>`
-   Paste the token, pick your name and role, and start.
-4. **Add it to the home screen** (Chrome menu → *Add to Home screen*, or Safari → Share → *Add to Home Screen*). It then opens full screen and works without signal.
+3. **Make the team link (team lead, once):** open the app with the data repo in the link,
+   `https://<your-user>.github.io/srm-field/#repo=<owner>/<data-repo>`,
+   paste the token in the box, tap *Open*, and the app shows **Share team link**. The team link is the app address with the key after the `#`; browsers never send that part to the web server, and the app removes it from the address bar as soon as it opens.
+4. **Everyone else taps the team link**, picks their name and starts. Nothing to type. Each phone records under its own name and writes only its own files.
+5. **Add it to the home screen** on Android (Chrome menu → *Add to Home screen*). It then opens full screen and works without signal.
 
-### Team members
-
-Fine-grained tokens can only reach repositories owned by the account that creates them. Two options:
-
-- **One shared token (simplest):** the data-repo owner creates one fine-grained token limited to that repository and shares it privately with the team for the mission. Each phone still records its own author name. Revoke it when the mission ends.
-- **Personal tokens:** add each member as a collaborator; each creates a *classic* token with the `repo` scope. Note that a classic token reaches all of that person's repositories.
-
-After the mission, revoke the token(s) and, if you like, archive the data repository.
+Anyone holding the team link can read and add to the records until the key is revoked, so share it only inside the team. To cut off access, revoke the token on GitHub and share a new team link (Team tab → *Use a new team link* on each phone, or just tap the new link). After the mission, revoke the token and, if you like, archive the data repository.
 
 ## Using it in the field
 
@@ -54,4 +48,4 @@ Score = (FC + 0.5 × PC) ÷ (FC + PC + NI) × 100. NA is excluded.
 
 ## Updating the app
 
-Edit the files, then bump `VERSION` in `sw.js` so phones pick up the new version (they show an *Update* prompt). The app has no build step and no dependencies: plain HTML, CSS and JavaScript served by GitHub Pages from the `main` branch root.
+Edit the files, then bump `VERSION` in `sw.js` so phones pick up the new version (they show an *Update* prompt). The app has no build step and no dependencies: plain HTML, CSS and JavaScript served by GitHub Pages from the `gh-pages` branch root (push `main` and `main:gh-pages`).

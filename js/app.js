@@ -136,7 +136,7 @@ const ROUTES = [
 ];
 let _current = null;
 function route() {
-  if (/^#(?!\/)/.test(location.hash) && /(repo|api)=/.test(location.hash)) { parsePrefill(); S.ui.connectStep = 1; }
+  if (/^#(?!\/)/.test(location.hash) && /(repo|api|key)=/.test(location.hash)) { parsePrefill(); S.ui.connectStep = 1; }
   const h = location.hash || '#/';
   if ((!S.settings || !S.content) && h !== '#/connect') { location.replace('#/connect'); return; }
   for (const [re, fn] of ROUTES) {
@@ -166,75 +166,159 @@ function go(h) { if (location.hash === h) rerender(); else location.hash = h; }
 /* ================================================================== CONNECT */
 function viewConnect() {
   setChrome({ tabs: false, appbar: false });
-  const pre = S.ui.prefill || {}, st = S.settings || {};
   viewEl().innerHTML = `
     <div class="hero">
       <div class="t-over">State Review Mission</div>
       <div class="t-display" style="margin-top:6px">Field companion</div>
-      <p>The SRM Guide checklist for every facility type, your observations, register-vs-portal counts and captioned photos. Saved on this phone first, then committed to your team's private GitHub repository.</p>
+      <p>The SRM Guide checklist for every facility type, your observations, register-vs-portal counts and captioned photos. Saved on this phone first, then to the team's private records.</p>
       <div class="loopline"><span>Prepare</span><i></i><span>Assess</span><i></i><span>Verify</span><i></i><span>Capture</span><i></i><span>Conclude</span></div>
     </div>
     <div id="cx"></div>`;
   const cx = $('#cx');
   if (S.ui.connectStep === 2 && S.ui.pending) return connectStep2(cx);
+  const pre = S.ui.prefill || {};
+  if (pre.key && !S.ui.autoTried) { S.ui.autoTried = true; return autoConnect(cx, pre); }
+  connectForm(cx);
+}
+/* ---- team link: the link carries the key, so tapping it opens the team's records with nothing to type */
+const okApi = a => /^https:\/\/api\.github\.com$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(a);
+function clearPrefill() { try { sessionStorage.removeItem('srm-prefill'); } catch (e) { /* private mode */ } }
+function parseTeamInput(text) {
+  const t = String(text || '').trim();
+  if (!t) return null;
+  const i = t.indexOf('#');
+  if (i >= 0) {
+    const p = new URLSearchParams(t.slice(i + 1));
+    const key = (p.get('key') || '').trim();
+    return key.length >= 20 ? { key, repo: p.get('repo') || '', branch: p.get('branch') || '', api: p.get('api') || '' } : null;
+  }
+  return /^[\w-]{20,}$/.test(t) ? { key: t, repo: '', branch: '', api: '' } : null;   // the key itself, pasted by the team lead
+}
+function teamLink(st) {
+  st = st || S.settings;
+  if (!st || !st.token) return '';
+  const q = [`repo=${st.owner}/${st.repo}`];
+  if (st.branch && st.branch !== 'main') q.push('branch=' + encodeURIComponent(st.branch));
+  if (st.apiBase && st.apiBase !== DEFAULT_API) q.push('api=' + encodeURIComponent(st.apiBase));
+  q.push('key=' + encodeURIComponent(st.token));
+  return location.origin + location.pathname + '#' + q.join('&');
+}
+async function copyTeamLink(st, done) {
+  const url = teamLink(st);
+  if (!url) return;
+  try { await navigator.clipboard.writeText(url); toast('Team link copied. Paste it in the team group.'); }
+  catch (e) { openSheet({ title: 'Team link', body: `<p class="t-caption" style="margin-top:0">Press and hold to copy it, then paste it in the team group.</p><textarea class="textarea" rows="5" readonly>${esc(url)}</textarea>` }); }
+  if (done) done();
+}
+async function shareTeamLink(st, done) {
+  const url = teamLink(st);
+  if (!url) return;
+  if (navigator.share) {
+    try { await navigator.share({ title: 'SRM field companion', text: 'SRM field app: tap the link, pick your name, start. Keep this link within the team.', url }); if (done) done(); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  copyTeamLink(st, done);
+}
+function markShared() { if (S.settings && !S.settings.linkShared) { S.settings.linkShared = true; idb.put('kv', 'settings', S.settings); } }
+function teamLinkCard(intro) {
+  return `<div class="card"><div class="t-label">${icon('share', 14)} Team link</div>
+    <p class="t-caption" style="margin:4px 0 10px">${intro}</p>
+    <div class="stack"><button class="btn primary block" data-act="sharelink">${icon('share', 18)} Share team link</button>
+    <button class="btn secondary block" data-act="copylink">${icon('copy', 18)} Copy team link</button></div></div>`;
+}
+function linkError(e) {
+  const s = e && e.status;
+  if (s === 401) return 'This team link no longer works: its key was replaced or has expired. Ask the team lead for the current link.';
+  if (s === 404) return 'The team\'s records were not found with this link. Ask the team lead for the current link.';
+  if (s === 0) return 'No signal. The first opening needs signal; try again when you have it.';
+  return (e && e.message) || String(e);
+}
+async function fetchTeam(tmp, onDownload) {
+  const ref = await gh(`/git/ref/heads/${encodeURIComponent(tmp.branch)}`, { settings: tmp });
+  const commit = await gh(`/git/commits/${ref.object.sha}`, { settings: tmp });
+  const tree = await gh(`/git/trees/${commit.tree.sha}?recursive=1`, { settings: tmp });
+  const ce = tree.tree.find(e => e.path === 'content/content.json');
+  if (!ce) throw new Error('These records have no checklist (content/content.json). Is it the right link?');
+  if (onDownload) onDownload();
+  const blob = await gh(`/git/blobs/${ce.sha}`, { settings: tmp });
+  const content = JSON.parse(new TextDecoder().decode(b64ToBytes(blob.content)));
+  if (content.schema !== 'srm-content/1') throw new Error('The checklist file is not in the expected format.');
+  const authors = {};
+  for (const e of tree.tree) { const m = e.path.match(/^data\/(?:visits\/[^/]+|journal)\/([^/]+)\.json$/); if (m) authors[m[1]] = (authors[m[1]] || 0) + 1; }
+  return { tmp, content, contentSha: ce.sha, authors };
+}
+async function autoConnect(cx, pre) {
+  const st = S.settings;
+  const repo = pre.repo || (st ? `${st.owner}/${st.repo}` : '');
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return connectForm(cx, 'This link does not say which records to open. Ask the team lead for the full team link.');
+  if (st && repo !== `${st.owner}/${st.repo}`) return connectForm(cx);
+  const api = (pre.api || (st && st.apiBase) || DEFAULT_API).replace(/\/+$/, '');
+  if (!okApi(api)) return connectForm(cx, 'This link points to an unknown server, so it was not opened.');
+  const [owner, name] = repo.split('/');
+  const tmp = { owner, repo: name, branch: pre.branch || (st && st.branch) || 'main', token: pre.key, apiBase: api };
+  cx.innerHTML = `<div class="card loading" style="text-align:center;padding:28px 16px">${icon('sync', 28)}<div class="t-strong" style="margin-top:10px" id="cx-stage">Opening the team's records…</div><div class="t-caption" style="margin-top:4px">The first opening needs signal; after that it works offline.</div></div>`;
+  try {
+    if (st && S.content) {            // already set up on this phone: just take the new key
+      await gh(`/git/ref/heads/${encodeURIComponent(tmp.branch)}`, { settings: tmp });
+      S.settings.token = tmp.token; await idb.put('kv', 'settings', S.settings);
+      S.sync.error = null; S.ui.prefill = null; clearPrefill();
+      go('#/'); toast('Team link updated'); sync('link');
+      return;
+    }
+    S.ui.pending = await fetchTeam(tmp, () => { const s = $('#cx-stage'); if (s) s.textContent = 'Downloading the checklist…'; });
+    S.ui.connectStep = 2;
+    connectStep2(cx);
+  } catch (e) { connectForm(cx, linkError(e)); }
+}
+function connectForm(cx, err) {
+  const pre = S.ui.prefill || {}, st = S.settings || {};
   const repoVal = pre.repo || (st.owner ? `${st.owner}/${st.repo}` : '');
+  const other = S.settings && pre.repo && pre.repo !== `${st.owner}/${st.repo}`;
   cx.innerHTML = `
-    ${S.settings && pre.repo && pre.repo !== `${st.owner}/${st.repo}` ? `<div class="banner">${icon('info')}<div>This link points to <b>${esc(pre.repo)}</b>. You are connected to ${esc(st.owner + '/' + st.repo)}. Connecting here switches repositories on this phone.</div></div>` : ''}
-    <div class="field"><span class="lbl">Data repository (private)</span>
-      <div class="input-wrap"><input class="input" id="cx-repo" placeholder="owner/repository" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(repoVal)}"></div>
-      <span class="help">The private repository where the team's records and photos are kept.</span></div>
-    <div class="field"><span class="lbl">Access token</span>
-      <div class="input-wrap"><input class="input" id="cx-token" type="password" placeholder="github_pat_…" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(st.token || '')}">
-      <button class="iconbtn" data-act="peek" aria-label="Show token">${icon('lock', 20)}</button></div>
-      <span class="help">Fine-grained token for this repository only, with Contents: Read and write, expiring after the mission. It stays on this phone and is never written to the repository or to a link.</span></div>
-    <details class="card sunken steps-help"><summary class="t-label" style="cursor:pointer">How to make a token (2 minutes)</summary>
+    ${other ? `<div class="banner">${icon('info')}<div>This link opens <b>${esc(pre.repo)}</b>. This phone is set up for ${esc(st.owner + '/' + st.repo)}; opening it switches the phone over.</div></div>` : ''}
+    <div class="card">
+      <div class="t-heading">Open with the team link</div>
+      <p class="t-caption" style="margin:6px 0 12px">Tap the team link shared in your group. It opens the team's records on this phone by itself; there is nothing to set up.</p>
+      <label class="field" style="margin:0"><span class="lbl">Or paste the team link here</span>
+        <textarea class="textarea" id="cx-link" rows="2" style="min-height:64px" placeholder="https://…/srm-field/#repo=…&amp;key=…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea></label>
+      <div id="cx-msg">${err ? `<div class="banner crit" style="margin-top:10px">${icon('alert')}<div>${esc(err)}</div></div>` : ''}</div>
+      <button class="btn primary block" data-act="connect" style="margin-top:12px">${icon('cloudok', 20)} Open the team's records</button>
+    </div>
+    <details class="card sunken steps-help"><summary class="t-label" style="cursor:pointer">Team lead: make the team link (once)</summary>
       <ol class="t-caption" style="color:var(--ink-900)">
-        <li>Sign in to GitHub in this phone's browser and open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Developer settings → Fine-grained tokens → Generate new token</a>.</li>
-        <li>Name it, for example "SRM field". Expiration: custom date after the mission.</li>
-        <li>Repository access: <b>Only select repositories</b> → pick the data repository.</li>
-        <li>Permissions → Repository permissions → <b>Contents: Read and write</b>. Metadata (read) is added automatically.</li>
-        <li>Generate, copy the token, paste it above. If your team lead shared a token with you, paste that instead.</li>
+        <li>On GitHub open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings → Developer settings → Fine-grained tokens → Generate new token</a>.</li>
+        <li>Name it, for example "SRM team link". Expiration: a custom date after the mission.</li>
+        <li>Repository access: <b>Only select repositories</b> → the team's records repository.</li>
+        <li>Repository permissions → <b>Contents: Read and write</b>. Generate it and copy it.</li>
+        <li>Paste it in the box above and tap <b>Open</b>. The app then gives you the team link to share in the group.</li>
       </ol></details>
     <details class="card sunken"><summary class="t-label" style="cursor:pointer">Advanced</summary>
+      <div class="field"><span class="lbl">Records repository</span><input class="input" id="cx-repo" placeholder="owner/repository" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(repoVal)}"></div>
       <div class="field"><span class="lbl">Branch</span><input class="input" id="cx-branch" value="${esc(pre.branch || st.branch || 'main')}" autocapitalize="off"></div>
       <div class="field"><span class="lbl">API address</span><input class="input" id="cx-api" value="${esc(pre.api || st.apiBase || DEFAULT_API)}" autocapitalize="off"><span class="help">Leave as https://api.github.com. A localhost address is accepted only for testing.</span></div>
     </details>
-    <div id="cx-msg"></div>
-    <button class="btn primary block" data-act="connect" style="margin-top:8px">${icon('cloudok', 20)} Connect & download checklist</button>
-    <p class="t-caption" style="text-align:center;margin:14px 8px">After the first connection the app works offline. Install it from the browser menu: <b>Add to Home screen</b>.</p>
+    <p class="t-caption" style="text-align:center;margin:14px 8px">After the first opening the app works offline. On Android: Chrome menu ⋮ → <b>Add to Home screen</b>.</p>
     ${S.settings && S.content ? `<button class="btn ghost block" data-act="cancel">Back to the app</button>` : ''}`;
   on(cx, {
-    peek: () => { const i = $('#cx-token'); i.type = i.type === 'password' ? 'text' : 'password'; },
-    cancel: () => { S.ui.prefill = null; go('#/'); },
+    cancel: () => { S.ui.prefill = null; clearPrefill(); go('#/'); },
     connect: async btn => {
-      const repo = $('#cx-repo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
-      const token = $('#cx-token').value.trim();
-      const branch = $('#cx-branch').value.trim() || 'main';
-      const api = $('#cx-api').value.trim().replace(/\/+$/, '') || DEFAULT_API;
       const msg = $('#cx-msg');
-      const fail = t => { msg.innerHTML = `<div class="banner crit">${icon('alert')}<div>${esc(t)}</div></div>`; btn.disabled = false; btn.innerHTML = `${icon('cloudok', 20)} Connect & download checklist`; };
-      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return fail('Write the repository as owner/name, for example myname/srm-data.');
-      if (token.length < 20) return fail('Paste the full access token.');
-      if (!/^https:\/\/api\.github\.com$|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(api)) return fail('The API address must be https://api.github.com (or localhost for testing).');
+      const fail = t => { msg.innerHTML = `<div class="banner crit" style="margin-top:10px">${icon('alert')}<div>${esc(t)}</div></div>`; btn.disabled = false; btn.innerHTML = `${icon('cloudok', 20)} Open the team's records`; };
+      const inp = parseTeamInput($('#cx-link').value);
+      if (!inp) return fail('Paste the whole team link from the group (it starts with https:// and contains key=).');
+      const repo = (inp.repo || $('#cx-repo').value).trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+      const branch = (inp.branch || $('#cx-branch').value).trim() || 'main';
+      const api = (inp.api || $('#cx-api').value).trim().replace(/\/+$/, '') || DEFAULT_API;
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return fail('The link does not say which records to open. Paste the whole team link, or fill Advanced → Records repository.');
+      if (!okApi(api)) return fail('The API address must be https://api.github.com (or localhost for testing).');
       const [owner, name] = repo.split('/');
-      const tmp = { owner, repo: name, branch, token, apiBase: api };
-      btn.disabled = true; btn.innerHTML = `${icon('sync', 20)} Connecting…`;
+      const tmp = { owner, repo: name, branch, token: inp.key, apiBase: api };
+      btn.disabled = true; btn.innerHTML = `${icon('sync', 20)} Opening…`;
       try {
-        const ref = await gh(`/git/ref/heads/${encodeURIComponent(branch)}`, { settings: tmp });
-        const commit = await gh(`/git/commits/${ref.object.sha}`, { settings: tmp });
-        const tree = await gh(`/git/trees/${commit.tree.sha}?recursive=1`, { settings: tmp });
-        const ce = tree.tree.find(e => e.path === 'content/content.json');
-        if (!ce) return fail('Connected, but this repository has no content/content.json. Is it the right repository?');
-        btn.innerHTML = `${icon('download', 20)} Downloading checklist…`;
-        const blob = await gh(`/git/blobs/${ce.sha}`, { settings: tmp });
-        const content = JSON.parse(new TextDecoder().decode(b64ToBytes(blob.content)));
-        if (content.schema !== 'srm-content/1') return fail('content/content.json is not in the expected format.');
-        const authors = {};
-        for (const e of tree.tree) { const m = e.path.match(/^data\/(?:visits\/[^/]+|journal)\/([^/]+)\.json$/); if (m) authors[m[1]] = (authors[m[1]] || 0) + 1; }
-        S.ui.pending = { tmp, content, contentSha: ce.sha, authors };
+        S.ui.pending = Object.assign(await fetchTeam(tmp, () => { btn.innerHTML = `${icon('download', 20)} Downloading the checklist…`; }), { pasted: !inp.repo });
         S.ui.connectStep = 2;
         connectStep2(cx);
-      } catch (e) { fail(e.message); }
+      } catch (e) { fail(linkError(e)); }
     }
   });
 }
@@ -246,7 +330,8 @@ function connectStep2(cx) {
     const sl = slug(sel.name);
     const existing = sl ? Object.keys(P.authors).filter(a => a === sl || a.startsWith(sl + '-')) : [];
     cx.innerHTML = `
-      <div class="banner teal">${icon('check')}<div>Connected to <b>${esc(P.tmp.owner + '/' + P.tmp.repo)}</b>. Checklist downloaded: ${C.modules.length} modules, ${C.modules.reduce((a, m) => a + m.items.length, 0)} checkpoints, ${C.facilities.length} facilities.</div></div>
+      <div class="banner teal">${icon('check')}<div>Team records opened. Checklist downloaded: ${C.modules.length} modules, ${C.modules.reduce((a, m) => a + m.items.length, 0)} checkpoints, ${C.facilities.length} facilities.</div></div>
+      ${P.pasted ? teamLinkCard('Ready to share. Everyone who taps it opens the team\'s records and picks their name; nothing to type. Anyone holding it can see and add records, so share it only in the team\'s group.') : ''}
       <div class="section-h"><span class="t-over">Who is recording on this phone?</span></div>
       <div class="who">${(C.team || []).map(t => `<button data-act="pick" data-name="${esc(t.name)}" class="${sel.name === t.name ? 'on' : ''}"><b>${esc(t.name)}</b><small>${esc(t.affiliation)}</small></button>`).join('')}</div>
       <div class="field"><span class="lbl">Or type your name</span><input class="input" id="cx-name" value="${esc(sel.name)}" placeholder="Dr Firstname Lastname" data-in="name"></div>
@@ -268,7 +353,9 @@ function connectStep2(cx) {
     'in:name': el => { sel.name = el.value; sel.resume = ''; $$('.who button', cx).forEach(b => b.classList.toggle('on', b.dataset.name === sel.name)); },
     'in:sub': el => { sel.subteam = el.value; },
     'ch:resume': el => { sel.resume = el.value; },
-    back: () => { S.ui.connectStep = 1; viewConnect(); },
+    back: () => { S.ui.connectStep = 1; S.ui.pending = null; viewConnect(); },
+    sharelink: () => shareTeamLink(P.tmp, () => { S.ui.linkShared = true; }),
+    copylink: () => copyTeamLink(P.tmp, () => { S.ui.linkShared = true; }),
     start: async btn => {
       const name = sel.name.trim();
       if (name.length < 3) { $('#cx-msg').innerHTML = `<div class="banner crit">${icon('alert')}<div>Choose or type your name.</div></div>`; return; }
@@ -277,11 +364,11 @@ function connectStep2(cx) {
       if (switching) { await resetLocal(); }
       const prevId = S.settings && !switching && slug(S.settings.authorName) === slug(name) ? S.settings.authorId : null;
       const authorId = sel.resume || prevId || `${slug(name)}-${Math.random().toString(36).slice(2, 6)}`;
-      S.settings = Object.assign({}, P.tmp, { authorId, authorName: name, role: sel.role, subteam: sel.subteam.trim(), connected: nowISO() });
+      S.settings = Object.assign({}, P.tmp, { authorId, authorName: name, role: sel.role, subteam: sel.subteam.trim(), connected: nowISO(), lead: !!P.pasted, linkShared: !!S.ui.linkShared });
       await idb.put('kv', 'settings', S.settings);
       S.content = P.content; _mm = null; await idb.put('kv', 'content', S.content);
       S.remote = { head: null, treeSha: null, index: {}, contentSha: P.contentSha }; await idb.put('kv', 'remote', S.remote);
-      S.ui.pending = null; S.ui.connectStep = 1; S.ui.prefill = null; S.ui.who = null;
+      S.ui.pending = null; S.ui.connectStep = 1; S.ui.prefill = null; S.ui.who = null; S.ui.linkShared = false; clearPrefill();
       go('#/');
       toast(`Welcome, ${name.split(' ').slice(0, 2).join(' ')}. Loading the team's records…`);
       sync('connect');
@@ -331,6 +418,7 @@ function viewJourney() {
   const hr = new Date().getHours();
 
   viewEl().innerHTML = `
+    ${S.settings.lead && !S.settings.linkShared ? `<div class="banner teal">${icon('share')}<div><b>Share the team link.</b> Everyone taps it, picks their name and starts; nothing to set up. <button class="linkbtn" data-act="sharelink">Share now</button></div></div>` : ''}
     <a class="card tap brieflink" href="#/brief"><span class="ficon">${icon('book', 22)}</span><div class="grow"><div class="t-strong">Mission brief</div><div class="t-caption">Plan, HIGH/LOW blocks, KPI headlines, gaps to verify, benchmarks, team</div></div>${icon('right', 18, 'faint')}</a>
     <div class="daychips">${plan.map(p => `<button class="daychip ${p.date === day.date ? 'on' : ''} ${p.date === today ? 'today' : ''}" data-act="day" data-d="${p.date}"><b>D${p.day}</b><small>${esc(fmtDay(p.date).replace(/^\w+,?\s*/, ''))}</small></button>`).join('')}</div>
     ${planDay(today) && hr >= 19 && S.sync.pending ? `<div class="banner">${icon('clock')}<div><b>8 PM cut-off.</b> ${plural(S.sync.pending, 'item')} still on this phone. Sync now so the document integrator can compile the day.</div></div>` : ''}
@@ -367,6 +455,7 @@ function viewJourney() {
     open: el => go(`#/v/${encodeURIComponent(el.dataset.v)}/prepare`),
     add: () => pickFacilitySheet({ date: day.date }),
     sugg: el => planSheet(facilityById(el.dataset.f), day.date),
+    sharelink: () => shareTeamLink(null, () => { markShared(); rerender(); }),
     'in:dnote': el => saveNote(el.value)
   });
 }
@@ -1078,11 +1167,13 @@ function viewTeam() {
     ${others.length ? `<div class="section-h"><span class="t-over">Also recording</span></div><div class="card" style="padding:4px 14px">${others.map(k => { const v0 = byAuthorName[k][0]; return `<div class="person">${avatar(v0.author.name)}<div class="grow"><div class="t-strong">${esc(v0.author.name)}</div><div class="t-caption">${plural(byAuthorName[k].length, 'visit')}</div></div></div>`; }).join('')}</div>` : ''}
     <div class="section-h"><span class="t-over">Activity</span></div>
     <div class="card" style="padding:4px 14px">${feed.length ? feed.map(({ v, mine }) => { const s = visitStats(v); return `<div class="feed" data-act="open" data-v="${esc(v.visitId)}" style="cursor:pointer">${avatar(v.author.name, mine)}<div class="grow"><b>${esc(mine ? 'You' : v.author.name)}</b> · ${esc(v.facility.name)}<div class="t-caption">${s.ans} checkpoints · ${plural(s.photos, 'photo')} · ${plural(s.findings, 'finding')} · ${esc(fmtWhen(v.updated))}</div></div></div>`; }).join('') : `<div class="empty">Nothing recorded yet.</div>`}</div>
+    <div class="section-h"><span class="t-over">Team link</span></div>
+    ${teamLinkCard('Everyone opens the app with this link: tap it, pick your name, start. Anyone holding it can see and add to the team\'s records, so share it only in the team\'s group.')}
     <div class="section-h"><span class="t-over">This phone</span></div>
     <div class="card"><dl class="kv"><dt>App</dt><dd>v${APP_VERSION}</dd><dt>Checklist</dt><dd>${C.modules.length} modules · ${C.modules.reduce((a, m) => a + m.items.length, 0)} checkpoints (${C.modules.filter(m => !m.supplementary).reduce((a, m) => a + m.items.length, 0)} from the SRM Guide)</dd><dt>Content built</dt><dd>${esc(fmtWhen(C.built))}</dd><dt>Storage</dt><dd id="storage">…</dd><dt>Scoring</dt><dd>${esc(C.meta.scoring)}</dd></dl>
       <div class="stack" style="margin-top:14px">
         <a class="btn secondary block" href="#/brief">${icon('book', 18)} Mission brief</a>
-        <button class="btn secondary block" data-act="token">${icon('lock', 18)} Replace access token</button>
+        <button class="btn secondary block" data-act="newlink">${icon('lock', 18)} Use a new team link</button>
         <button class="btn secondary block" data-act="backup">${icon('download', 18)} Export my records (JSON)</button>
         <button class="btn secondary block" data-act="update">${icon('sync', 18)} Check for app update</button>
         <button class="btn danger block" data-act="forget">${icon('trash', 18)} Forget this phone</button></div></div>`;
@@ -1091,13 +1182,15 @@ function viewTeam() {
     profile: profileSheet,
     sync: () => sync('manual'),
     open: el => go(`#/v/${encodeURIComponent(el.dataset.v)}/prepare`),
-    token: tokenSheet,
+    newlink: newLinkSheet,
+    sharelink: () => shareTeamLink(null, markShared),
+    copylink: () => copyTeamLink(null, markShared),
     backup: async () => { const b = await exportBackup(); const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = `srm-field-backup-${S.settings.authorId}-${todayISO()}.json`; a.click(); },
     update: async () => { if (!navigator.serviceWorker) return toast('Updates are automatic in this browser.'); const r = await navigator.serviceWorker.getRegistration(); if (r) { await r.update(); toast(r.installing || r.waiting ? 'Update found; it installs in a moment.' : 'You have the latest version.'); } },
     forget: async () => {
       const n = countPending();
       if (n && !(await confirmSheet('Items not uploaded yet', `${plural(n, 'item')} on this phone are not in GitHub yet. Forgetting the phone deletes them. Sync first unless you are sure.`, 'Delete anyway', true))) return;
-      if (!(await confirmSheet('Forget this phone?', 'Removes the token and every record and photo stored on this phone. The repository is not touched.', 'Forget', true))) return;
+      if (!(await confirmSheet('Forget this phone?', 'Removes the team link and every record and photo stored on this phone. The team\'s records on GitHub are not touched.', 'Forget', true))) return;
       await resetLocal(); await idb.clear('kv'); S.settings = null; S.content = null; location.replace('#/connect'); location.reload();
     }
   });
@@ -1123,18 +1216,21 @@ function profileSheet() {
     }
   });
 }
-function tokenSheet() {
+function newLinkSheet() {
   openSheet({
-    title: 'Replace access token',
-    body: `<p class="t-caption" style="margin-top:0">Paste a new fine-grained token for ${esc(S.settings.owner + '/' + S.settings.repo)} with Contents: Read and write.</p>
-      <label class="field"><span class="lbl">Token</span><input class="input" id="tk" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…"></label><div id="tk-msg"></div>`,
-    foot: `<button class="btn primary" data-ok>Check & save</button>`,
+    title: 'Use a new team link',
+    body: `<p class="t-caption" style="margin-top:0">If the team lead sent a new team link, paste it here. Your records on this phone stay as they are.</p>
+      <label class="field"><span class="lbl">Team link</span><textarea class="textarea" id="tk" rows="3" style="min-height:64px" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…#repo=…&amp;key=…"></textarea></label><div id="tk-msg"></div>`,
+    foot: `<button class="btn primary" data-ok>Check & use</button>`,
     onMount: sh => {
       $('[data-ok]', sh).onclick = async () => {
-        const token = $('#tk', sh).value.trim(); if (token.length < 20) return;
-        const tmp = Object.assign({}, S.settings, { token });
-        try { await gh(`/git/ref/heads/${encodeURIComponent(tmp.branch || 'main')}`, { settings: tmp }); S.settings.token = token; await idb.put('kv', 'settings', S.settings); S.sync.error = null; closeSheet(); toast('Token saved'); sync('manual'); }
-        catch (e) { $('#tk-msg', sh).innerHTML = `<div class="banner crit">${icon('alert')}<div>${esc(e.message)}</div></div>`; }
+        const bad = t => { $('#tk-msg', sh).innerHTML = `<div class="banner crit">${icon('alert')}<div>${esc(t)}</div></div>`; };
+        const inp = parseTeamInput($('#tk', sh).value);
+        if (!inp) return bad('Paste the whole team link (it contains key=).');
+        if (inp.repo && inp.repo !== `${S.settings.owner}/${S.settings.repo}`) return bad('This link opens other records. To move this phone to another team, use Forget this phone first.');
+        const tmp = Object.assign({}, S.settings, { token: inp.key });
+        try { await gh(`/git/ref/heads/${encodeURIComponent(tmp.branch || 'main')}`, { settings: tmp }); S.settings.token = inp.key; await idb.put('kv', 'settings', S.settings); S.sync.error = null; closeSheet(); toast('Team link updated'); sync('manual'); }
+        catch (e) { bad(linkError(e)); }
       };
     }
   });
@@ -1179,12 +1275,17 @@ function fabCapture() {
 /* ------------------------------------------------------------------ boot */
 function parsePrefill() {
   const h = location.hash || '';
-  if (!/[#&]?(repo|api)=/.test(h) || h.startsWith('#/')) return;
+  if (h.startsWith('#/') || !/(^#|&)(repo|api|key)=/.test(h)) return;
   const p = new URLSearchParams(h.replace(/^#/, ''));
-  S.ui.prefill = { repo: p.get('repo') || '', api: p.get('api') || '', branch: p.get('branch') || '' };
-  try { sessionStorage.setItem('srm-prefill', JSON.stringify(S.ui.prefill)); } catch (e) { /* private mode */ }
-  const same = S.settings && S.ui.prefill.repo === `${S.settings.owner}/${S.settings.repo}`;
-  history.replaceState(null, '', location.pathname + location.search + (same ? '#/' : '#/connect'));
+  S.ui.prefill = { repo: p.get('repo') || '', api: p.get('api') || '', branch: p.get('branch') || '', key: (p.get('key') || '').trim() };
+  S.ui.autoTried = false;
+  const st = S.settings;
+  const sameRepo = !!st && (!S.ui.prefill.repo || S.ui.prefill.repo === `${st.owner}/${st.repo}`);
+  const nothingNew = sameRepo && !!S.content && (!S.ui.prefill.key || S.ui.prefill.key === st.token);
+  if (nothingNew) { S.ui.prefill = null; clearPrefill(); }
+  else { try { sessionStorage.setItem('srm-prefill', JSON.stringify(S.ui.prefill)); } catch (e) { /* private mode */ } }
+  // take the key out of the address bar at once, so it is not left in history or bookmarks
+  history.replaceState(null, '', location.pathname + location.search + (nothingNew ? '#/' : '#/connect'));
 }
 function registerSW() {
   navigator.serviceWorker.register('sw.js').then(reg => {
