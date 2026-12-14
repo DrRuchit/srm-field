@@ -131,7 +131,8 @@ const ROUTES = [
   [/^#\/v\/([^/]+)(?:\/(prepare|assess|verify|capture|conclude))?(?:\/([^/]+))?$/, (id, step, sub) => viewVisit(id, step || 'prepare', sub)],
   [/^#\/report$/, () => viewReport()],
   [/^#\/report\/print$/, () => viewReportPrint()],
-  [/^#\/team$/, () => viewTeam()]
+  [/^#\/team$/, () => viewTeam()],
+  [/^#\/brief$/, () => viewBrief()]
 ];
 let _current = null;
 function route() {
@@ -330,6 +331,7 @@ function viewJourney() {
   const hr = new Date().getHours();
 
   viewEl().innerHTML = `
+    <a class="card tap brieflink" href="#/brief"><span class="ficon">${icon('book', 22)}</span><div class="grow"><div class="t-strong">Mission brief</div><div class="t-caption">Plan, HIGH/LOW blocks, KPI headlines, gaps to verify, benchmarks, team</div></div>${icon('right', 18, 'faint')}</a>
     <div class="daychips">${plan.map(p => `<button class="daychip ${p.date === day.date ? 'on' : ''} ${p.date === today ? 'today' : ''}" data-act="day" data-d="${p.date}"><b>D${p.day}</b><small>${esc(fmtDay(p.date).replace(/^\w+,?\s*/, ''))}</small></button>`).join('')}</div>
     ${planDay(today) && hr >= 19 && S.sync.pending ? `<div class="banner">${icon('clock')}<div><b>8 PM cut-off.</b> ${plural(S.sync.pending, 'item')} still on this phone. Sync now so the document integrator can compile the day.</div></div>` : ''}
     <div class="card teal ringcard">
@@ -1079,6 +1081,7 @@ function viewTeam() {
     <div class="section-h"><span class="t-over">This phone</span></div>
     <div class="card"><dl class="kv"><dt>App</dt><dd>v${APP_VERSION}</dd><dt>Checklist</dt><dd>${C.modules.length} modules · ${C.modules.reduce((a, m) => a + m.items.length, 0)} checkpoints (${C.modules.filter(m => !m.supplementary).reduce((a, m) => a + m.items.length, 0)} from the SRM Guide)</dd><dt>Content built</dt><dd>${esc(fmtWhen(C.built))}</dd><dt>Storage</dt><dd id="storage">…</dd><dt>Scoring</dt><dd>${esc(C.meta.scoring)}</dd></dl>
       <div class="stack" style="margin-top:14px">
+        <a class="btn secondary block" href="#/brief">${icon('book', 18)} Mission brief</a>
         <button class="btn secondary block" data-act="token">${icon('lock', 18)} Replace access token</button>
         <button class="btn secondary block" data-act="backup">${icon('download', 18)} Export my records (JSON)</button>
         <button class="btn secondary block" data-act="update">${icon('sync', 18)} Check for app update</button>
@@ -1195,6 +1198,74 @@ function registerSW() {
   let reloaded = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (!hadController || reloaded) return; reloaded = true; location.reload(); });
 }
+/* ================================================================== MISSION BRIEF */
+function fmtHeadline(h) {
+  const v = Number(h.value), it = String(h.item);
+  if (isNaN(v)) return esc(h.value);
+  if (/fold change/i.test(it)) return '×' + String(+v.toFixed(2));
+  if (/% change/i.test(it)) return (v > 0 ? '+' : '') + v.toFixed(1) + '%';
+  if (/\(%\)/.test(it)) return v.toFixed(1) + '%';
+  if (/1 in N/i.test(it)) return '1 in ' + Math.round(v);
+  return fmtNum(v);
+}
+function viewBrief() {
+  setChrome({ tabs: 'journey' });
+  const C = S.content, m = C.meta, p = m.proposal || {};
+  appbar({ back: '#/', over: `${m.title} · ${m.district}`, title: 'Mission brief' });
+  const recsBy = {};
+  for (const r of C.recommendations || []) (recsBy[r.gap_id] = recsBy[r.gap_id] || []).push(r);
+  const nCp = C.modules.reduce((a, x) => a + x.items.length, 0);
+  const types = (C.visitTypes || []).filter(t => (t.modules || []).length);
+  const today = todayISO();
+  const ka = C.kpiAnnexure || { columns: [], items: [] };
+  viewEl().innerHTML = `
+    <div class="card teal">
+      <div class="t-over" style="color:var(--saffron-400)">${esc(m.source || m.title)}</div>
+      <div class="t-heading" style="margin:6px 0 4px">${esc(m.district)} district · HQ ${esc(m.hq)}</div>
+      <div class="t-caption" style="color:rgba(255,255,255,.82)">${esc(fmtDay(m.dates[0]))} – ${esc(fmtDay(m.dates[m.dates.length - 1]))} · ${m.blocks.length} blocks: ${esc(m.blocks.join(', '))}</div>
+      <div class="briefgrid">
+        <div><small>Proposed HIGH block</small><b>${esc(p.high || '–')}</b><span>alt. ${esc(p.highAlt || '–')}</span></div>
+        <div><small>Proposed LOW block</small><b>${esc(p.low || '–')}</b><span>alt. ${esc(p.lowAlt || '–')}</span></div>
+        <div><small>Daily cut-off</small><b>${esc(m.cutoff)}</b><span>notes and findings in</span></div>
+        <div><small>Checklist</small><b>${nCp}</b><span>checkpoints · ${C.modules.length} modules</span></div>
+      </div>
+      ${p.status ? `<div class="t-caption" style="margin-top:10px;color:rgba(255,255,255,.75)">${esc(p.status)}</div>` : ''}
+    </div>
+    <div class="card">
+      <div class="t-label" style="margin-bottom:6px">How to use this page</div>
+      <ol class="t-caption" style="margin:0;padding-left:18px;color:var(--ink-900)">
+        <li><b>Journey:</b> pick the day, add each facility as a stop, open it.</li>
+        <li><b>Prepare → Assess:</b> rate every checkpoint FC / PC / NI / NA and write what you saw.</li>
+        <li><b>Verify:</b> count 2–3 indicators in the register and compare with the portal (±10%).</li>
+        <li><b>Capture:</b> photos are captioned and named by the SRM rule; no patient faces or names.</li>
+        <li><b>Conclude:</b> key message, findings with owner and timeline. The <b>Report</b> tab compiles all 13 sections by itself.</li>
+        <li><b>Sync:</b> records go to the team's private GitHub repository. With no signal they wait on this phone; sync before the 8 PM cut-off.</li>
+      </ol>
+      <p class="t-caption" style="margin:8px 0 0">${esc(m.scoring)}</p>
+    </div>
+    <div class="section-h"><span class="t-over">Day plan</span></div>
+    ${(C.plan || []).map(d => `<details class="card" ${d.date === today ? 'open' : ''}><summary class="row" style="cursor:pointer;list-style:none"><span class="sno">D${d.day}</span><div class="grow"><div class="t-strong">${esc(d.title)}</div><div class="t-caption">${esc(fmtDay(d.date))}${d.date === today ? ' · today' : ''} · ${esc(d.focus || '')}</div></div>${icon('down', 18, 'faint')}</summary>
+      <ul class="plain t-caption" style="color:var(--ink-900);margin:10px 0 0">${(d.activities || []).map(a => `<li>${esc(a)}</li>`).join('')}</ul>
+      ${(d.suggest || []).length ? `<div class="chips wrap" style="margin-top:10px">${d.suggest.map(id => facilityById(id)).filter(Boolean).map(f => `<a class="chip" href="#/f/${encodeURIComponent(f.id)}">${esc(f.name)}</a>`).join('')}</div>` : ''}</details>`).join('')}
+    <div class="section-h"><span class="t-over">KPI headlines · desk review</span></div>
+    <div class="hl">${(C.headlines || []).map(h => `<div><b>${fmtHeadline(h)}</b><small>${esc(String(h.item).replace(/\s*\(%\)\s*$/, ''))}</small></div>`).join('')}</div>
+    <div class="section-h"><span class="t-over">Gaps to verify · ${(C.gaps || []).length}</span></div>
+    ${(C.gaps || []).map(g => `<div class="flag ${g.critical === 'Yes' ? 'Critical' : 'High'}"><div class="row wrap" style="gap:6px">${tag(g.gap_id, 'Neutral')}${tag(g.domain, 'Teal')}${g.critical === 'Yes' ? tag('Critical', 'Critical') : ''}</div>
+      <div class="ft">${esc(g.gap_evidence)}</div>${g.critical_criteria ? `<div class="t-caption">${esc(g.critical_criteria)}</div>` : ''}
+      ${(recsBy[g.gap_id] || []).map(r => `<div class="fv"><b>${esc(r.rec_id)} · ${esc(r.priority)} · ${esc(r.horizon)}</b><br>${esc(r.recommendation)}<div class="t-caption" style="margin-top:4px">Responsible: ${esc(r.responsible)} · Check: ${esc(r.checkpoint)}</div></div>`).join('')}</div>`).join('')}
+    <div class="section-h"><span class="t-over">Benchmarks</span></div>
+    <div class="card"><div class="tblwrap"><table class="kpis"><thead><tr><th>Indicator</th><th>Value</th><th>Scope</th></tr></thead><tbody>${(C.benchmarks || []).map(b => `<tr><td>${esc(b.indicator)}<div class="t-caption">${esc(b.period)} · ${esc(b.source)}</div></td><td><b>${esc(b.value)}</b><div class="t-caption">${esc(b.unit)}</div></td><td>${esc(b.scope)}</td></tr>`).join('')}</tbody></table></div></div>
+    <div class="section-h"><span class="t-over">Checklist by visit type</span></div>
+    <div class="card" style="padding:4px 14px">${types.map(t => `<div class="fac" style="cursor:default"><div class="ficon">${icon('checklist', 20)}</div><div class="grow"><div class="t-strong">${esc(t.label)}</div><div class="t-caption">${esc(t.modules.join(', '))} · ${t.modules.map(id => (moduleMap().get(id) || { items: [] }).items.length).reduce((a, b) => a + b, 0)} checkpoints</div></div></div>`).join('')}</div>
+    <div class="section-h"><span class="t-over">SRM Guide · approach</span></div>
+    ${(C.approach || []).map(a => `<details class="card"><summary class="t-label" style="cursor:pointer">${esc(a.title)}</summary><p class="t-caption" style="white-space:pre-wrap;color:var(--ink-900);margin:8px 0 0">${esc(a.text)}</p></details>`).join('')}
+    <details class="card"><summary class="t-label" style="cursor:pointer">KPI annexure · ${ka.items.length} indicators${ka.pages ? ' · SRM Guide p. ' + esc(pagesTxt(ka.pages)) : ''}</summary>
+      <div class="tblwrap" style="margin-top:8px"><table class="kpis small"><thead><tr>${ka.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${ka.items.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
+    <div class="section-h"><span class="t-over">Review team</span></div>
+    <div class="card" style="padding:4px 14px">${(C.team || []).map(t => `<div class="person"><span class="av lg">${esc(initials(t.name))}</span><div class="grow"><div class="t-strong">${esc(t.name)}</div><div class="t-caption">${esc(t.affiliation)}${t.role ? ' · ' + esc(t.role) : ''}${t.note ? ' · ' + esc(t.note) : ''}</div></div>${t.phone ? `<a class="iconbtn" href="tel:${esc(String(t.phone).replace(/[^\d+]/g, ''))}" aria-label="Call ${esc(t.name)}">${icon('phone', 20)}</a>` : ''}</div>`).join('')}</div>
+    <p class="t-caption" style="margin:14px 2px 6px">A personal field companion built from the SRM Guide and the district KPI workbook. Not an official document.</p>`;
+}
+
 async function boot() {
   try { await loadState(); }
   catch (e) { viewEl().innerHTML = `<div class="banner crit" style="margin:16px">${icon('alert')}<div>This browser blocked offline storage (${esc(e.message)}). Open the link in Chrome or Safari, not in a private window.</div></div>`; return; }
